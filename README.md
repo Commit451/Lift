@@ -1,30 +1,22 @@
 # Lift
+
 Simple Android Application update logic component
 
-[![](https://jitpack.io/v/Commit451/Lift.svg)](https://jitpack.io/#Commit451/Lift)
+[![Build](https://github.com/Commit451/Lift/actions/workflows/ci.yml/badge.svg)](https://github.com/Commit451/Lift/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/com.commit451/lift.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/com.commit451/lift)
+
+## Dependency
+
+Add `mavenCentral()` to your dependency repositories, then use the latest published version:
+
+```kotlin
+dependencies {
+    implementation("com.commit451:lift:2.0.2")
+}
+```
 
 # About
 When upgrading a database, you get callbacks such as `onUpgrade(oldVersion, newVersion)`. But, these are only useful and usable when you are dealing with database migrations. What about when you need to upgrade `SharedPreferences`, switch from SQLite to Realm, etc? Lift aims to fill those gaps and allow an upgrade path for any possible app version upgrade you might need, making use of the apps version code.
-
-## Gradle Dependency
-
-Add this in your root `build.gradle` file (**not** your module `build.gradle` file):
-
-```gradle
-allprojects {
-	repositories {
-		...
-		maven { url "https://jitpack.io" }
-	}
-}
-```
-
-Then, add the library to your project `build.gradle`
-```gradle
-dependencies {
-    implementation("com.github.Commit451:Lift:latest.version.here")
-}
-```
 
 # Usage
 
