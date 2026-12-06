@@ -1,4 +1,9 @@
 [versions]
+compileSdk = "37"
+compileSdkMinor = "2"
+targetSdk = "37"
+appMinSdk = "23"
+libraryMinSdk = "15"
 agp = "9.5.3"
 kotlin = "2.5.0"
 vanniktech = "0.37.0"
