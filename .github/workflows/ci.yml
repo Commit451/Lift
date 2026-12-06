@@ -39,8 +39,262 @@ jobs:
       - name: Set up Gradle and validate wrapper
         uses: gradle/actions/setup-gradle@v6.4.1
 
+      - name: Verify committed wrapper regeneration
+        env:
+          COMPILER_JAVA_HOME: ${{ steps.compiler-jdk.outputs.path }}
+          RELEASE_SIGNING_ENABLED: 'false'
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          files = (
+              "gradlew", "gradlew.bat",
+              "gradle/wrapper/gradle-wrapper.jar",
+              "gradle/wrapper/gradle-wrapper.properties",
+          )
+          original = {name: Path(name).read_bytes() for name in files}
+          properties = dict(
+              line.split("=", 1)
+              for line in original[files[-1]].decode("utf-8").splitlines()
+              if line.strip() and not line.lstrip().startswith(("#", "!"))
+          )
+          url = properties["distributionUrl"].replace("\\:", ":")
+          distribution = re.fullmatch(r"gradle-(.+)-(bin|all)\.zip", url.rsplit("/", 1)[-1])
+          if distribution is None:
+              raise SystemExit("Cannot derive wrapper version/type from distributionUrl")
+          subprocess.run([
+              "./gradlew", "wrapper",
+              "--gradle-version", distribution[1],
+              "--distribution-type", distribution[2],
+              "--gradle-distribution-sha256-sum", properties["distributionSha256Sum"],
+              "--warning-mode", "all",
+              "-Dorg.gradle.java.installations.paths="
+              + os.environ["COMPILER_JAVA_HOME"] + "," + os.environ["JAVA_HOME"],
+          ], check=True)
+          for name, expected in original.items():
+              actual = Path(name).read_bytes()
+              if not name.endswith(".jar"):
+                  expected = expected.replace(b"\r\n", b"\n")
+                  actual = actual.replace(b"\r\n", b"\n")
+              if actual != expected:
+                  raise SystemExit(f"Wrapper regeneration changed {name}")
+          print(f"Wrapper regeneration: {len(original)} committed files match (text EOL normalized)")
+          PY
+
       - name: Build, test, lint, and verify local publication
+        id: producer
+        env:
+          RELEASE_SIGNING_ENABLED: 'false'
+        run: |
+          staged_repo="$(mktemp -d "$RUNNER_TEMP/lift-maven.XXXXXX")"
+          printf 'STAGED_MAVEN_REPO=%s\n' "$staged_repo" >> "$GITHUB_ENV"
+          gradle_args=(
+            --warning-mode all
+            "-Dorg.gradle.java.installations.paths=${{ steps.compiler-jdk.outputs.path }},$JAVA_HOME"
+            "-Dmaven.repo.local=$staged_repo"
+          )
+          ./gradlew clean build check :app:bundleRelease lintRelease :lift:publishToMavenLocal \
+            :buildEnvironment :app:buildEnvironment :lift:buildEnvironment "${gradle_args[@]}"
+          for variant in debug release; do
+            ./gradlew :app:dependencies --configuration "${variant}RuntimeClasspath" \
+              :lift:dependencies --configuration "${variant}RuntimeClasspath" "${gradle_args[@]}"
+          done
+
+      - name: Summarize test and lint XML
+        if: ${{ !cancelled() && steps.producer.outcome != 'skipped' }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          test_reports = sorted(Path(".").glob("*/build/test-results/**/TEST-*.xml"))
+          tests = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
+          for path in test_reports:
+              root = ET.parse(path).getroot()
+              if root.tag != "testsuite":
+                  raise SystemExit(f"Unexpected test XML structure: {path}")
+              for key in tests:
+                  tests[key] += int(root.get(key, "0"))
+          print(f"Unit test XML: reports={len(test_reports)}, " +
+                ", ".join(f"{key}={value}" for key, value in tests.items()))
+          if tests["tests"] == 0:
+              print("Unit tests: 0 executed (NO-SOURCE/no test cases), not a passing suite")
+
+          lint_reports = sorted(Path(".").glob("*/build/reports/lint-results*.xml"))
+          lint = dict.fromkeys(("Error", "Fatal", "Warning", "Information"), 0)
+          for path in lint_reports:
+              for issue in ET.parse(path).getroot().iter("issue"):
+                  severity = issue.get("severity")
+                  if severity in lint:
+                      lint[severity] += 1
+          missing_release = sum(
+              not Path(module, "build/reports/lint-results-release.xml").is_file()
+              for module in ("app", "lift")
+          )
+          print(f"Lint XML: reports={len(lint_reports)}, missing_release={missing_release}, " +
+                ", ".join(f"{key}={value}" for key, value in lint.items()))
+          if tests["failures"] or tests["errors"]:
+              raise SystemExit("Test XML contains failures or errors")
+          if missing_release or lint["Error"] or lint["Fatal"]:
+              raise SystemExit("Release lint XML missing or lint Error/Fatal issues found")
+          PY
+
+      - name: Generate independent Android publication consumer
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import tempfile
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          from zipfile import ZipFile
+
+          repository = Path(os.environ["STAGED_MAVEN_REPO"])
+          publications = []
+          minimum_sdks = []
+          namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+          for pom in sorted(repository.rglob("*.pom")):
+              metadata = ET.parse(pom).getroot()
+              if metadata.findtext("m:packaging", namespaces=namespace) != "aar":
+                  continue
+              coordinate = tuple(
+                  metadata.findtext("m:" + key, namespaces=namespace)
+                  for key in ("groupId", "artifactId", "version")
+              )
+              if not all(coordinate):
+                  raise SystemExit(f"Incomplete Maven coordinates: {pom.relative_to(repository)}")
+              with ZipFile(pom.with_suffix(".aar")) as aar:
+                  manifest = ET.fromstring(aar.read("AndroidManifest.xml"))
+              uses_sdk = manifest.find("uses-sdk")
+              if uses_sdk is None:
+                  raise SystemExit("Published AAR is missing uses-sdk")
+              minimum_sdks.append(int(uses_sdk.attrib[
+                  "{http://schemas.android.com/apk/res/android}minSdkVersion"
+              ]))
+              publications.append(coordinate)
+          if not publications:
+              raise SystemExit("No staged Maven AAR publications found")
+
+          consumer = Path(tempfile.mkdtemp(prefix="lift-consumer-", dir=os.environ["RUNNER_TEMP"]))
+
+          def write(relative, content):
+              target = consumer / relative
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_text(content.lstrip("\n"), encoding="utf-8")
+
+          write("gradle/libs.versions.toml", Path("gradle/libs.versions.toml").read_text(encoding="utf-8"))
+          write("settings.gradle.kts", """
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  exclusiveContent {
+                      forRepository {
+                          maven { url = uri(@REPOSITORY@) }
+                      }
+                      filter {
+                          @MODULES@
+                      }
+                  }
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LiftPublicationConsumer"
+          include(":app")
+          """.replace("@REPOSITORY@", json.dumps(repository.as_uri()))
+             .replace("@MODULES@", "\n                ".join(
+                 f"includeModule({json.dumps(group)}, {json.dumps(artifact)})"
+                 for group, artifact, _ in publications
+             )))
+          write("build.gradle.kts", """
+          plugins {
+              alias(libs.plugins.android.application) apply false
+              // Select the producer's Kotlin runtime for AGP's built-in Kotlin.
+              alias(libs.plugins.kotlin.jvm) apply false
+          }
+          """)
+          write("gradle.properties", """
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.caching=true
+          org.gradle.configuration-cache=true
+          """)
+          write("app/build.gradle.kts", """
+          plugins {
+              alias(libs.plugins.android.application)
+          }
+          android {
+              namespace = "ci.lift.consumer"
+              compileSdk {
+                  version = release(libs.versions.compileSdk.get().toInt()) {
+                      minorApiLevel = libs.versions.compileSdkMinor.get().toInt()
+                  }
+              }
+              defaultConfig {
+                  applicationId = "ci.lift.consumer"
+                  minSdk = @MIN_SDK@
+                  targetSdk = libs.versions.targetSdk.get().toInt()
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          java {
+              toolchain {
+                  languageVersion = JavaLanguageVersion.of(17)
+              }
+          }
+          dependencies {
+              @DEPENDENCIES@
+          }
+          """.replace("@MIN_SDK@", str(max(minimum_sdks)))
+             .replace("@DEPENDENCIES@", "\n    ".join(
+                 f"implementation({json.dumps(':'.join(coordinate))})"
+                 for coordinate in publications
+             )))
+          write("app/src/main/AndroidManifest.xml", "<manifest><application /></manifest>\n")
+          # These methods compile against the staged AAR; neither is invoked.
+          write("app/src/main/java/ci/lift/consumer/JavaProbe.java", """
+          package ci.lift.consumer;
+
+          import android.content.Context;
+
+          public final class JavaProbe {
+              public static void probe(Context context) {
+                  com.commit451.lift.Lift.INSTANCE.track(context);
+              }
+          }
+          """)
+          write("app/src/main/kotlin/ci/lift/consumer/KotlinProbe.kt", """
+          package ci.lift.consumer
+
+          import android.content.Context
+          import com.commit451.lift.Lift
+
+          fun probeKotlin(context: Context) {
+              Lift.track(context)
+          }
+          """)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"CONSUMER_DIR={consumer}\n")
+          print(f"Independent consumer: {len(publications)} staged AAR publication(s), minSdk={max(minimum_sdks)}")
+          PY
+
+      - name: Compile Java and Kotlin consumer against staged publications
         run: >-
-          ./gradlew clean build :app:bundleRelease lintRelease :lift:publishToMavenLocal
+          ./gradlew -p "$CONSUMER_DIR"
+          :buildEnvironment :app:buildEnvironment
+          :app:dependencies --configuration debugRuntimeClasspath :app:assembleDebug
           --warning-mode all
           -Dorg.gradle.java.installations.paths="${{ steps.compiler-jdk.outputs.path }},$JAVA_HOME"
